@@ -1,8 +1,10 @@
 ﻿import { useState, useEffect, useCallback } from 'react';
-import { ClipboardList, Users, Activity, Filter, ChevronLeft, ChevronRight, Refresh, Search } from 'reicon-react';
+import { ClipboardList, Users, Activity, Filter, ChevronLeft, ChevronRight, Refresh, Search, Download, FileText, Print } from 'reicon-react';
+import * as XLSX from 'xlsx';
 import { adminAPI, getProfileImageUrl } from '../../services/api-client';
 import { formatSafeDate } from '../../utils/format-date';
 import { describeUserAgent } from '../../utils/user-agent';
+import { notify } from '../../utils/toast';
 
 const staffActionLabels = {
     login: 'Login',
@@ -117,6 +119,38 @@ const userActionTypes = ['all', 'register', 'login', 'logout', 'profile_update',
 
 const ALL_ACTION_LABELS = { ...staffActionLabels, ...userActionLabels };
 
+const tabLabels = {
+    all: 'All Activity',
+    staff: 'Admin & Staff',
+    user: 'Visitors'
+};
+
+const sourceLabels = {
+    staff: 'Admin & Staff',
+    user: 'Visitor'
+};
+
+// The API caps a page at 100 rows, so an export walks the filtered result set in
+// pages. The page cap keeps one click from running for an unbounded amount of
+// time; if it is reached the caller is told the export was truncated.
+const EXPORT_PAGE_SIZE = 100;
+const MAX_EXPORT_PAGES = 200;
+
+const EXPORT_HEADERS = [
+    'Date',
+    'Time',
+    'User',
+    'Email / Username',
+    'Role',
+    'Action',
+    'Description',
+    'Entity Type',
+    'Entity ID',
+    'Source',
+    'IP Address',
+    'Device'
+];
+
 const formatIdentifier = (value) => value
     ? value.replaceAll('_', ' ').replace(/\b\w/g, letter => letter.toUpperCase())
     : 'Unknown';
@@ -143,6 +177,72 @@ const formatClockTime = (dateString) => {
     return date.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 };
 
+const escapeHtml = (value) => String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+const exportDate = (value) => {
+    const formatted = formatSafeDate(value, { dateStyle: 'medium' });
+    return formatted === '-' ? '' : formatted;
+};
+
+const exportTimestamp = () => new Date().toLocaleString('sv-SE').replace(' ', '_').replace(/:/g, '-');
+
+const logName = (log) => log.actor_name || `${log.first_name || ''} ${log.last_name || ''}`.trim() || 'Deleted account';
+const logHandle = (log) => log.username ? `@${log.username}` : (log.email || log.actor_email || '');
+const logRole = (log) => log.role || (log.source === 'staff' ? 'staff' : 'user');
+const logDevice = (log) => describeUserAgent(log.user_agent).label;
+
+// One row per entry, in exactly EXPORT_HEADERS order, so no column can drift.
+const buildExportRow = (log, labels) => {
+    const role = logRole(log);
+    return [
+        exportDate(log.created_at),
+        formatClockTime(log.created_at) === '-' ? '' : formatClockTime(log.created_at),
+        logName(log),
+        logHandle(log),
+        roleLabels[role] || formatIdentifier(role),
+        labels[log.action_type] || formatIdentifier(log.action_type),
+        log.action_description || '',
+        log.entity_type ? formatIdentifier(log.entity_type) : '',
+        log.entity_id ?? '',
+        sourceLabels[log.source] || '',
+        log.ip_address || '',
+        logDevice(log)
+    ];
+};
+
+const csvCell = (value) => {
+    const text = String(value ?? '');
+    return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+};
+
+const downloadCsv = (headers, rows, filename) => {
+    const csv = [headers, ...rows].map(row => row.map(csvCell).join(',')).join('\r\n');
+    // The BOM keeps Excel from mojibaking non-ASCII names when it opens the file.
+    const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+};
+
+// Width per column taken from its widest cell, so headings never clip.
+const fitColumns = (rows, columnCount) => Array.from({ length: columnCount }, (_, index) => ({
+    wch: Math.min(rows.reduce((widest, row) => {
+        const cell = row[index];
+        if (cell === null || cell === undefined) return widest;
+        return Math.max(widest, String(cell).length + 2);
+    }, 12), 40)
+}));
+
 const AdminLogs = () => {
     const [activeTab, setActiveTab] = useState('all');
     const [logs, setLogs] = useState({ all: [], staff: [], user: [] });
@@ -150,6 +250,7 @@ const AdminLogs = () => {
     const [summary, setSummary] = useState({});
     const [loading, setLoading] = useState(true);
     const [refreshing, setRefreshing] = useState(false);
+    const [exporting, setExporting] = useState('');
     const [error, setError] = useState('');
     const [actionFilter, setActionFilter] = useState('all');
     const [roleFilter, setRoleFilter] = useState('all');
@@ -221,6 +322,219 @@ const AdminLogs = () => {
         ...(observedActions || []).map(item => item.action_type).filter(Boolean)
     ])];
 
+    // Same filter shape the table uses, so an export matches what is on screen,
+    // including the staff tab's lack of a visitor role filter.
+    const exportRequestOptions = (nextOffset) => ({
+        limit: EXPORT_PAGE_SIZE,
+        offset: nextOffset,
+        actionType: actionFilter === 'all' ? '' : actionFilter,
+        role: activeTab === 'staff' ? (roleFilter === 'user' ? '' : roleFilter) : roleFilter,
+        search,
+        startDate,
+        endDate
+    });
+
+    const loadAllFilteredLogs = async () => {
+        const request = LOG_REQUESTS[activeTab];
+        const collected = [];
+        let total = 0;
+        for (let page = 0; page < MAX_EXPORT_PAGES; page += 1) {
+            const data = await request(exportRequestOptions(collected.length));
+            total = Number(data.total) || 0;
+            const rows = Array.isArray(data.logs) ? data.logs : [];
+            if (rows.length === 0) break;
+            collected.push(...rows);
+            if (collected.length >= total) break;
+        }
+        return { rows: collected, total, truncated: collected.length < total };
+    };
+
+    const filterLabel = (type) => {
+        if (type === 'all') return 'All actions';
+        return labels[type] || formatIdentifier(type);
+    };
+
+    const buildMeta = (rowCount, total, truncated) => [
+        ['Generated at', new Date().toLocaleString('en-US')],
+        ['Scope', tabLabels[activeTab]],
+        ['Action filter', filterLabel(actionFilter)],
+        ['Role filter', roleFilter === 'all' ? 'All roles' : (roleLabels[roleFilter] || formatIdentifier(roleFilter))],
+        ['Search', search || 'None'],
+        ['Start date', startDate || 'Beginning'],
+        ['End date', endDate || 'Latest'],
+        ['Entries exported', rowCount],
+        ['Entries matching filters', total],
+        ['Truncated', truncated ? 'Yes - narrow the filters to export the rest' : 'No']
+    ];
+
+    const exportExcel = (rows, meta) => {
+        const workbook = XLSX.utils.book_new();
+
+        const detailSheet = XLSX.utils.aoa_to_sheet([EXPORT_HEADERS, ...rows]);
+        detailSheet['!cols'] = fitColumns([EXPORT_HEADERS, ...rows], EXPORT_HEADERS.length);
+        detailSheet['!autofilter'] = { ref: detailSheet['!ref'] };
+        XLSX.utils.book_append_sheet(workbook, detailSheet, 'Activity Logs');
+
+        const summaryRows = [['Activity Log Export'], [], ...meta];
+        const summarySheet = XLSX.utils.aoa_to_sheet(summaryRows);
+        summarySheet['!cols'] = fitColumns(summaryRows, 2);
+        XLSX.utils.book_append_sheet(workbook, summarySheet, 'Summary');
+
+        XLSX.writeFile(workbook, `Zoo_Activity_Logs_${activeTab}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    };
+
+    const exportCsv = (rows) => {
+        downloadCsv(EXPORT_HEADERS, rows, `Zoo_Activity_Logs_${activeTab}_${new Date().toISOString().slice(0, 10)}.csv`);
+    };
+
+    const printLogs = (rows, total, truncated) => {
+        const periodLabel = startDate || endDate
+            ? `${startDate ? exportDate(startDate) : 'Beginning'} to ${endDate ? exportDate(endDate) : 'Latest'}`
+            : 'All recorded dates';
+        const generatedAt = new Date().toLocaleString('en-US');
+        const meta = [
+            ['Scope', tabLabels[activeTab]],
+            ['Period', periodLabel],
+            ['Action', filterLabel(actionFilter)],
+            ['Role', roleFilter === 'all' ? 'All roles' : (roleLabels[roleFilter] || formatIdentifier(roleFilter))],
+            ['Search', search || 'None'],
+            ['Entries', rows.length.toLocaleString()],
+            ['Generated', generatedAt]
+        ];
+        const metaHtml = meta
+            .map(([label, value]) => `<span><strong>${escapeHtml(label)}:</strong> ${escapeHtml(value)}</span>`)
+            .join('');
+        const rowsHtml = rows.map((log) => {
+            const role = logRole(log);
+            return `<tr>
+                <td class="nowrap">${escapeHtml(exportDate(log.created_at))}<br><span class="muted">${escapeHtml(formatClockTime(log.created_at))}</span></td>
+                <td>${escapeHtml(logName(log))}<br><span class="muted">${escapeHtml(logHandle(log) || 'No account detail')}</span></td>
+                <td class="nowrap">${escapeHtml(roleLabels[role] || formatIdentifier(role))}</td>
+                <td class="nowrap">${escapeHtml(labels[log.action_type] || formatIdentifier(log.action_type))}</td>
+                <td>${escapeHtml(log.action_description || '-')}</td>
+                <td class="nowrap">${escapeHtml(log.ip_address || '-')}</td>
+                <td>${escapeHtml(logDevice(log))}</td>
+            </tr>`;
+        }).join('');
+        const truncationNote = truncated
+            ? `<p class="note"><strong>Note:</strong> This printout contains the first ${escapeHtml(rows.length.toLocaleString())} of ${escapeHtml(total.toLocaleString())} matching entries. Narrow the filters to include the rest.</p>`
+            : '';
+
+        const html = `<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8" />
+    <title>BulusanZoo-Activity-Logs-${exportTimestamp()}.pdf</title>
+    <style>
+        * { box-sizing: border-box; }
+        html, body { margin: 0; }
+        body { font-family: Arial, sans-serif; color: #111; font-size: 8.5pt; line-height: 1.35; }
+        .letterhead { text-align: center; border-bottom: 2px solid #222; padding-bottom: 5px; }
+        .letterhead strong { display: block; font-size: 15pt; font-weight: 700; }
+        .letterhead span { font-size: 10pt; }
+        .subject { margin: 10pt 0 6pt; font-size: 14pt; font-weight: 700; text-align: center; }
+        p { margin: 0 0 6pt; text-align: left; }
+        .meta { display: flex; flex-wrap: wrap; gap: 3pt 14pt; margin-bottom: 8pt; font-size: 8pt; color: #333; }
+        table { width: 100%; border-collapse: collapse; }
+        thead { display: table-header-group; }
+        th, td { border: 1px solid #999; padding: 3pt 4pt; text-align: left; vertical-align: top; }
+        th { background: #eee; font-weight: 700; font-size: 8pt; }
+        tbody tr { break-inside: avoid; page-break-inside: avoid; }
+        .muted { color: #666; font-size: 7.5pt; }
+        .nowrap { white-space: nowrap; }
+        .note { margin-top: 8pt; font-size: 8pt; }
+        @page { size: A4 landscape; margin: 10mm; }
+    </style>
+</head>
+<body>
+    <header class="letterhead"><strong>Bulusan Zoo Calapan</strong><span>Administrative Activity Log</span></header>
+    <div class="subject">Activity Log Report</div>
+    <p>This report lists recorded activity for the selected scope. Each entry shows the actor, the action taken, the timestamp, and the network address and device recorded at the time of the action.</p>
+    <div class="meta">${metaHtml}</div>
+    <table>
+        <thead>
+            <tr>
+                <th>Date &amp; Time</th>
+                <th>User</th>
+                <th>Role</th>
+                <th>Action</th>
+                <th>Description</th>
+                <th>IP Address</th>
+                <th>Device</th>
+            </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+    </table>
+    ${truncationNote}
+    <p class="note">Generated from the Bulusan Zoo Calapan admin logs on ${escapeHtml(generatedAt)}.</p>
+</body>
+</html>`;
+
+        const iframe = document.createElement('iframe');
+        iframe.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;border:none;z-index:9999;visibility:hidden';
+        document.body.appendChild(iframe);
+        const doc = iframe.contentDocument || iframe.contentWindow.document;
+        doc.open();
+        doc.write(html);
+        doc.close();
+        iframe.style.visibility = 'visible';
+        const printWhenReady = async () => {
+            try {
+                await iframe.contentDocument.fonts?.ready;
+                await new Promise(resolve => setTimeout(resolve, 300));
+                iframe.contentWindow.focus();
+                iframe.contentWindow.print();
+            } catch (printError) {
+                console.error('Error preparing log printout:', printError);
+                notify.error("Couldn't prepare the printout.");
+            } finally {
+                iframe.remove();
+            }
+        };
+        iframe.addEventListener('afterprint', () => iframe.remove(), { once: true });
+        setTimeout(() => iframe.remove(), 30000);
+        if (doc.readyState === 'complete') printWhenReady();
+        else iframe.addEventListener('load', printWhenReady, { once: true });
+    };
+
+    const handleExport = async (kind) => {
+        if (exporting) return;
+        setExporting(kind);
+        try {
+            const { rows: sourceRows, total, truncated } = await loadAllFilteredLogs();
+            if (sourceRows.length === 0) {
+                notify.info('No log entries match the current filters.');
+                return;
+            }
+
+            const rows = sourceRows.map(log => buildExportRow(log, labels));
+            const meta = buildMeta(rows.length, total, truncated);
+
+            if (kind === 'excel') {
+                exportExcel(rows, meta);
+            } else if (kind === 'csv') {
+                exportCsv(rows);
+            } else {
+                printLogs(sourceRows, total, truncated);
+            }
+
+            if (kind !== 'print') {
+                if (truncated) {
+                    notify.success(`Exported the first ${rows.length.toLocaleString()} log entries.`, {
+                        description: `${total.toLocaleString()} entries matched; narrow the filters to export the rest.`
+                    });
+                } else {
+                    notify.success(`Exported ${rows.length} log ${rows.length === 1 ? 'entry' : 'entries'}.`);
+                }
+            }
+        } catch (exportError) {
+            console.error('Error exporting activity logs:', exportError);
+            notify.error("Couldn't export the activity logs.");
+        } finally {
+            setExporting('');
+        }
+    };
+
     if (loading) {
         return (
             <div className="flex items-center justify-center h-64">
@@ -245,7 +559,37 @@ const AdminLogs = () => {
                         <p className="text-sm text-gray-500">Every action by admins, staff and visitors, with device and location details.</p>
                     </div>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                    <button
+                        type="button"
+                        onClick={() => handleExport('excel')}
+                        disabled={Boolean(exporting)}
+                        title="Export every entry matching the current filters to an Excel workbook"
+                        className="flex items-center gap-2 px-4 py-2.5 rounded-xl border border-green-300 bg-white text-green-900 font-semibold hover:bg-green-50 disabled:opacity-60 disabled:cursor-not-allowed transition"
+                    >
+                        <Download size={16} />
+                        {exporting === 'excel' ? 'Preparing…' : 'Export Excel'}
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => handleExport('csv')}
+                        disabled={Boolean(exporting)}
+                        title="Export every entry matching the current filters to a CSV file"
+                        className="flex items-center gap-2 px-4 py-2.5 rounded-xl border border-green-300 bg-white text-green-900 font-semibold hover:bg-green-50 disabled:opacity-60 disabled:cursor-not-allowed transition"
+                    >
+                        <FileText size={16} />
+                        {exporting === 'csv' ? 'Preparing…' : 'Export CSV'}
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => handleExport('print')}
+                        disabled={Boolean(exporting)}
+                        title="Open a print-ready report; choose Save as PDF in the print dialog to keep a PDF copy"
+                        className="flex items-center gap-2 px-4 py-2.5 rounded-xl border border-green-300 bg-white text-green-900 font-semibold hover:bg-green-50 disabled:opacity-60 disabled:cursor-not-allowed transition"
+                    >
+                        <Print size={16} />
+                        {exporting === 'print' ? 'Preparing…' : 'Print / PDF'}
+                    </button>
                     <button
                         onClick={handleRefresh}
                         disabled={refreshing}
