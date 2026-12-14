@@ -1,4 +1,5 @@
 import { Calendar as ReiconCalendar, ChartBar as ReiconChartBar, ChevronDown as ReiconChevronDown, ChevronExpandY as ReiconChevronExpandY, ChevronUp as ReiconChevronUp, Clipboard as ReiconClipboard, Download as ReiconDownload, FileText as ReiconFileText, Print as ReiconPrint, Refresh as ReiconRefresh, Search as ReiconSearch, Ticket as ReiconTicket, TrendUp as ReiconTrendUp, Users as ReiconUsers } from 'reicon-react';
+import { buildReportHtml, prepareDocument } from './report-pdf-template';
 import { useState, useEffect, useMemo } from 'react';
 import * as XLSX from 'xlsx';
 import { adminAPI } from '../../services/api-client';
@@ -122,13 +123,6 @@ const Reports = () => {
         if (!status) return 'N/A';
         return status.charAt(0).toUpperCase() + status.slice(1);
     };
-
-    const escapeHtml = (value) => String(value ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
 
     const formatLongDate = (value) => {
         const normalized = normalizeReportDate(value);
@@ -381,16 +375,7 @@ const Reports = () => {
             return;
         }
 
-        const { start, end } = getReportMeta();
-        const totalAmount = reportTotals.totalAmount.toLocaleString();
-        const totalQuantity = reportTotals.totalQuantity.toLocaleString();
-        const summaryCards = [
-            ['Total Revenue', `PHP ${toExportNumber(stats.totalRevenue).toLocaleString()}`],
-            ['Tickets Sold', toExportNumber(stats.ticketsSold).toLocaleString()],
-            ['Total Visitors', toExportNumber(stats.visitors).toLocaleString()],
-            ['Average Revenue / Day', `PHP ${Math.round(toExportNumber(reportData.totalRevenue) / reportDays).toLocaleString()}`]
-        ].map(([label, value]) => `<div class="metric"><strong>${escapeHtml(value)}</strong><span>${escapeHtml(label)}</span></div>`).join('');
-
+        const { start, end, title } = getReportMeta();
         const groupedRows = Object.values(reportRows.reduce((groups, row) => {
             const classification = reportData.type === 'events'
                 ? 'Event Reservations'
@@ -401,112 +386,48 @@ const Reports = () => {
             groups[key].amount += row.amount;
             groups[key].records += 1;
             return groups;
-        }, {}));
-        const rowsHtml = groupedRows.map((row) => (
-            `<tr>
-                <td>${escapeHtml(row.type)}</td>
-                <td class="num">${escapeHtml(row.records.toLocaleString())}</td>
-                <td class="num">${escapeHtml(row.quantity.toLocaleString())}</td>
-                <td class="num">₱${escapeHtml(row.amount.toLocaleString())}</td>
-                <td>${escapeHtml(row.status)}</td>
-            </tr>`
-        )).join('');
+        }, {})).sort((a, b) => b.amount - a.amount || b.records - a.records);
 
-        const html = `<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="utf-8" />
-    <title>BulusanZoo-Report-${exportTimestamp()}.pdf</title>
-    <style>
-        * { box-sizing: border-box; }
-         html, body { width: 210mm !important; max-width: 210mm !important; height: 297mm !important; margin: 0 !important; overflow: hidden !important; }
-         body { padding: 1in; font-family: Arial, sans-serif; color: #111; font-size: 11pt; line-height: 1.5; text-align: left; }
-         .letterhead { text-align: center; border-bottom: 2px solid #222; padding-bottom: 5px; }
-         .letterhead strong { display: block; font-size: 16pt; font-weight: 700; }
-         .letterhead span { font-size: 11pt; }
-         .subject { margin: 0 0 8pt; font-size: 16pt; font-weight: 700; text-align: center; }
-         p { margin: 0 0 8pt; text-align: left; }
-         .meta { font-size: 11pt; margin-bottom: 8pt; color: #333; }
-         .meta span { display: inline-block; margin-right: 14px; }
-         .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin: 7px 0; break-inside: avoid; }
-         .metric { border: 1px solid #777; padding: 5px; }
-         .metric strong, .metric span { display: block; }
-         .metric strong { font-size: 13pt; margin-bottom: 2pt; }
-         .metric span { color: #555; font-size: 11pt; }
-         table { width: 100%; border-collapse: collapse; margin-top: 6px; }
-         th, td { border: 1px solid #777; padding: 3pt 4pt; font-size: 11pt; line-height: 1.5; text-align: left; }
-         th { background: #eee; }
-        td.num { text-align: right; }
-         tfoot td { font-weight: 700; background: #fafafa; }
-         thead { display: table-header-group; }
-         tfoot { display: table-footer-group; }
-         tr, .metric, .summary { break-inside: avoid; page-break-inside: avoid; }
-         .summary { margin-top: 8pt; font-size: 11pt; color: #333; }
-         @page { size: A4 portrait; margin: 0; }
-         @media print {
-             html, body { width: 210mm !important; height: 297mm !important; }
-         }
-    </style>
-</head>
-<body>
-    <header class="letterhead"><strong>Bulusan Zoo Calapan</strong><span>Administrative Report Memorandum</span></header>
-    <div class="subject">${escapeHtml(reportData.reportType)} Summary</div>
-    <p>To the concerned administrative officers:</p>
-    <p>This memorandum provides a consolidated review of operational records for the period indicated below. The summarized figures and classifications are presented for administrative evaluation, planning, and official reference.</p>
-    <div class="meta">
-        <span>Date Range: ${escapeHtml(formatLongDate(start))} to ${escapeHtml(formatLongDate(end))}</span>
-        <span>Records: ${reportRows.length}</span>
-    </div>
-    <div class="metrics">${summaryCards}</div>
-    <table>
-        <thead>
-            <tr>
-                <th>Report Classification</th>
-                <th>Records</th>
-                <th>Quantity</th>
-                <th>Amount</th>
-                <th>Status</th>
-            </tr>
-        </thead>
-        <tbody>
-            ${rowsHtml}
-        </tbody>
-        <tfoot>
-            <tr>
-                <td colspan="2">Summary</td>
-                <td class="num">${escapeHtml(totalQuantity)}</td>
-                <td class="num">₱${escapeHtml(totalAmount)}</td>
-                <td></td>
-            </tr>
-        </tfoot>
-    </table>
-    <div class="summary">Detailed record-level data remains available in the corresponding Excel export.</div>
-</body>
-</html>`;
+        const peso = (value) => `\u20B1${toExportNumber(value).toLocaleString('en-PH')}`;
+        const html = buildReportHtml({
+            title: `${title} Summary`,
+            startLabel: formatLongDate(start),
+            endLabel: formatLongDate(end),
+            generatedAt: new Date(),
+            recordCount: reportRows.length,
+            metrics: [
+                ['Total Revenue', peso(stats.totalRevenue)],
+                ['Tickets Sold', toExportNumber(stats.ticketsSold).toLocaleString('en-PH')],
+                ['Total Visitors', toExportNumber(stats.visitors).toLocaleString('en-PH')],
+                ['Average Revenue per Day', peso(Math.round(toExportNumber(reportData.totalRevenue) / reportDays))],
+            ],
+            groups: groupedRows,
+            totals: { records: reportRows.length, quantity: reportTotals.totalQuantity, amount: reportTotals.totalAmount },
+            origin: window.location.origin,
+            filename: `BulusanZoo-Report-${exportTimestamp()}`,
+        });
 
         const iframe = document.createElement('iframe');
-        iframe.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;border:none;z-index:9999;visibility:hidden';
+        iframe.style.cssText = 'position:fixed;left:-10000px;top:0;width:210mm;height:297mm;border:none;visibility:hidden';
         document.body.appendChild(iframe);
         const doc = iframe.contentDocument || iframe.contentWindow.document;
         doc.open();
         doc.write(html);
         doc.close();
-        iframe.style.visibility = 'visible';
+
         const printWhenReady = async () => {
             try {
-                await iframe.contentDocument.fonts?.ready;
-                await new Promise(resolve => setTimeout(resolve, 300));
+                await prepareDocument(iframe.contentDocument);
                 iframe.contentWindow.focus();
                 iframe.contentWindow.print();
             } catch (error) {
                 console.error('Error preparing PDF export:', error);
                 notify.error("Couldn't prepare the PDF export.");
-            } finally {
                 iframe.remove();
             }
         };
         iframe.addEventListener('afterprint', () => iframe.remove(), { once: true });
-        setTimeout(() => iframe.remove(), 30000);
+        setTimeout(() => iframe.remove(), 60000);
         if (doc.readyState === 'complete') printWhenReady();
         else iframe.addEventListener('load', printWhenReady, { once: true });
     };
