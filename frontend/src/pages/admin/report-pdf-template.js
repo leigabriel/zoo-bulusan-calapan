@@ -98,7 +98,6 @@ export const buildReportHtml = ({
     const remarks = `<p class="remarks"><strong>Remarks:</strong> ${count(recordCount)} record${recordCount === 1 ? '' : 's'} included. Amounts are in Philippine Pesos (₱). Record-level details are in the corresponding Excel export.</p>`;
 
     const signature = `<div class="signature">
-        <div class="label">Certified correct:</div>
         <div class="sign"><img src="${escapeHtml(origin)}/images/signature-benter.png" alt="Signature" /></div>
         <div class="name">${escapeHtml(SIGNATORY_NAME)}</div>
         <div class="role">City Economic Enterprise Development Officer</div>
@@ -179,7 +178,6 @@ export const buildReportHtml = ({
     .data tfoot td { font-weight: 700; }
     .remarks { margin: 4mm 0 0; font-size: 10pt; color: #000; }
     .signature { margin-top: auto; align-self: flex-end; width: 78mm; text-align: center; flex-shrink: 0; }
-    .signature .label { text-align: left; font-size: 10.5pt; margin-bottom: 0.5mm; }
     .signature .sign { height: 22mm; display: flex; align-items: flex-end; justify-content: center; }
     .signature img { max-height: 22mm; max-width: 66mm; object-fit: contain; }
     .signature .name { border-top: 1pt solid #111; margin-top: 1.5mm; padding-top: 1.2mm; font-size: 11.5pt; font-weight: 700; letter-spacing: 0.3pt; }
