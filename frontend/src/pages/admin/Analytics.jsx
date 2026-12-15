@@ -1,6 +1,7 @@
 import { createElement, useEffect, useState } from 'react';
 import Chart from 'react-apexcharts';
 import * as XLSX from 'xlsx';
+import { buildAnalyticsHtml, prepareDocument } from './report-pdf-template';
 import { Activity, Calendar, ChartBar, CheckCircle, DollarCircle, Download, Pet, Print, Ticket, Users } from 'reicon-react';
 import { adminAPI } from '../../services/api-client';
 import { notify } from '../../utils/toast';
@@ -9,7 +10,6 @@ const numberFormat = new Intl.NumberFormat('en-PH');
 const currencyFormat = new Intl.NumberFormat('en-PH', { style: 'currency', currency: 'PHP', maximumFractionDigits: 0 });
 const colors = ['#22c55e', '#3b82f6', '#a855f7', '#f59e0b', '#ef4444'];
 const metricTones = { green: 'bg-green-100 text-green-700', blue: 'bg-blue-100 text-blue-700', purple: 'bg-purple-100 text-purple-700', amber: 'bg-amber-100 text-amber-700' };
-const escapeHtml = value => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 const longDate = value => {
     if (!value) return '';
     const date = new Date(`${String(value).slice(0, 10)}T00:00:00`);
@@ -117,73 +117,48 @@ const Analytics = () => {
         }
     };
 
-    const printReport = () => {
-        const metricRows = [
-            ['Confirmed/completed reservations', numberFormat.format(summary.reservations || 0), 'Scheduled visitors', numberFormat.format(summary.scheduledVisitors || 0)],
-            ['Estimated admission fees', currencyFormat.format(summary.estimatedFees || 0), 'Average party size', Number(summary.averagePartySize || 0).toFixed(1)],
-            ['Pending verification', numberFormat.format(summary.pendingVerification || 0), 'Cancellation rate', `${cancellationRate.toFixed(1)}%`],
-            ['Registered users', numberFormat.format(summary.totalUsers || 0), 'Animal inventory', numberFormat.format(summary.totalAnimals || 0)],
-            ['Upcoming events', numberFormat.format(summary.upcomingEvents || 0), 'Reporting period', periodLabel]
-        ].map(row => `<tr>${row.map((cell, index) => `<${index % 2 ? 'td' : 'th'}>${escapeHtml(cell)}</${index % 2 ? 'td' : 'th'}>`).join('')}</tr>`).join('');
-        const statusRows = statuses.map(item => `<tr><td>${escapeHtml(item.status.replace('_', ' '))}</td><td>${numberFormat.format(item.count)}</td><td>${numberFormat.format(item.visitors)}</td></tr>`).join('');
-        const mixRows = mix.filter(item => item.type !== 'Resident' || item.count > 0).map(item => `<tr><td>${escapeHtml(item.type)}</td><td>${numberFormat.format(item.count)}</td><td>${totalAdmissions ? (item.count / totalAdmissions * 100).toFixed(1) : '0.0'}%</td><td>${escapeHtml(currencyFormat.format(item.estimatedFees))}</td></tr>`).join('');
-        const weekdayRows = weekdays.map(item => `<tr><td>${escapeHtml(item.day)}</td><td>${numberFormat.format(item.visitors)}</td></tr>`).join('');
+    const printReport = async () => {
+        const html = buildAnalyticsHtml({
+            startLabel: data?.meta ? longDate(data.meta.startDate) : '',
+            endLabel: data?.meta ? longDate(data.meta.endDate) : '',
+            metricRows: [
+                ['Confirmed/completed reservations', numberFormat.format(summary.reservations || 0), 'Scheduled visitors', numberFormat.format(summary.scheduledVisitors || 0)],
+                ['Estimated admission fees', currencyFormat.format(summary.estimatedFees || 0), 'Average party size', Number(summary.averagePartySize || 0).toFixed(1)],
+                ['Pending verification', numberFormat.format(summary.pendingVerification || 0), 'Cancellation rate', `${cancellationRate.toFixed(1)}%`],
+                ['Registered users', numberFormat.format(summary.totalUsers || 0), 'Animal inventory', numberFormat.format(summary.totalAnimals || 0)],
+                ['Upcoming events', numberFormat.format(summary.upcomingEvents || 0), 'Attendance rate', `${attendanceRate.toFixed(1)}%`]
+            ],
+            statusRows: statuses.map(item => ({ label: item.status.replace('_', ' '), records: numberFormat.format(item.count), visitors: numberFormat.format(item.visitors) })),
+            mixRows: mix.filter(item => item.type !== 'Resident' || item.count > 0).map(item => ({
+                type: item.type,
+                count: numberFormat.format(item.count),
+                share: `${totalAdmissions ? (item.count / totalAdmissions * 100).toFixed(1) : '0.0'}%`,
+                fees: currencyFormat.format(item.estimatedFees)
+            })),
+            weekdays: weekdays.map(item => ({ day: String(item.day).slice(0, 3), visitors: numberFormat.format(item.visitors) })),
+            note: 'Admission fees are estimates based on PHP 40 per adult and PHP 20 per child; Bulusan residents are assigned no admission fee. Estimated fees are not recorded payment revenue.',
+            origin: window.location.origin,
+            filename: `BulusanZoo-Analytic-${exportTimestamp()}`
+        });
 
         const iframe = document.createElement('iframe');
-        iframe.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;border:none;z-index:9999;visibility:hidden';
+        iframe.style.cssText = 'position:fixed;left:-10000px;top:0;width:210mm;height:297mm;border:none;visibility:hidden';
         document.body.appendChild(iframe);
         const doc = iframe.contentDocument || iframe.contentWindow.document;
         doc.open();
-        doc.write(`<!doctype html><html><head><meta charset="utf-8"><title>BulusanZoo-Analytic-${exportTimestamp()}.pdf</title><style>
-            @page { size: A4 portrait; margin: 0; }
-            * { box-sizing: border-box; }
-            html, body { width: 210mm; height: 297mm; margin: 0; overflow: hidden; }
-            body { padding: 1in; font-family: Arial, sans-serif; color: #111; font-size: 11pt; line-height: 1.5; text-align: left; }
-            .letterhead { text-align: center; border-bottom: 2px solid #222; padding-bottom: 5px; }
-            .letterhead strong { display: block; font-size: 16pt; font-weight: 700; }
-            .letterhead span { font-size: 11pt; }
-            .subject { margin: 0 0 8pt; font-size: 16pt; font-weight: 700; text-align: center; }
-            p { margin: 0 0 8pt; text-align: left; }
-            h2 { margin: 0 0 8pt; font-size: 13pt; font-weight: 700; text-align: left; }
-            .columns { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; align-items: start; }
-            table { width: 100%; border-collapse: collapse; break-inside: avoid; }
-            th, td { border: 1px solid #777; padding: 3pt 4pt; font-size: 11pt; line-height: 1.5; text-align: left; }
-            th { background: #eee; font-weight: 700; }
-            td { text-align: right; }
-            .data td:first-child { text-align: left; text-transform: capitalize; }
-            .note { margin-top: 8pt; font-size: 11pt; }
-        </style></head><body>
-            <header class="letterhead"><strong>Bulusan Zoo Calapan</strong><span>Administrative Analytics Memorandum</span></header>
-            <div class="subject">Operational Analytics Summary</div>
-            <p>To the concerned administrative officers:</p>
-            <p>This memorandum presents the consolidated operational indicators for <strong>${escapeHtml(periodLabel)}</strong>. The information below summarizes reservation activity, visitor attendance, admission composition, and institutional activity for management review and planning.</p>
-            <h2>Executive Summary</h2><table>${metricRows}</table>
-            <div class="columns">
-                <section><h2>Reservation Status</h2><table class="data"><thead><tr><th>Status</th><th>Records</th><th>Visitors</th></tr></thead><tbody>${statusRows}</tbody></table></section>
-                <section><h2>Admission Classification</h2><table class="data"><thead><tr><th>Type</th><th>Count</th><th>Share</th><th>Est. Fees</th></tr></thead><tbody>${mixRows}</tbody></table></section>
-            </div>
-            <h2>Weekday Visitor Demand</h2><table class="data"><thead><tr><th>Day</th><th>Scheduled Visitors</th></tr></thead><tbody>${weekdayRows}</tbody></table>
-            <p class="note"><strong>Methodological note:</strong> Admission fees are estimates based on PHP 40 per adult and PHP 20 per child; Bulusan residents are assigned no admission fee. Estimated fees are not recorded payment revenue.</p>
-        </body></html>`);
+        doc.write(html);
         doc.close();
-        iframe.style.visibility = 'visible';
-        const printWhenReady = async () => {
-            try {
-                await iframe.contentDocument.fonts?.ready;
-                await new Promise(resolve => setTimeout(resolve, 300));
-                iframe.contentWindow.focus();
-                iframe.contentWindow.print();
-            } catch (error) {
-                console.error('Error preparing PDF export:', error);
-                notify.error("Couldn't prepare the PDF export.");
-            } finally {
-                iframe.remove();
-            }
-        };
         iframe.addEventListener('afterprint', () => iframe.remove(), { once: true });
-        setTimeout(() => iframe.remove(), 30000);
-        if (doc.readyState === 'complete') printWhenReady();
-        else iframe.addEventListener('load', printWhenReady, { once: true });
+        setTimeout(() => iframe.remove(), 60000);
+        try {
+            await prepareDocument(iframe.contentDocument);
+            iframe.contentWindow.focus();
+            iframe.contentWindow.print();
+        } catch (error) {
+            console.error('Error preparing PDF export:', error);
+            notify.error("Couldn't prepare the PDF export.");
+            iframe.remove();
+        }
     };
 
     if (loading) return <div className="flex h-64 items-center justify-center"><div className="h-10 w-10 animate-spin rounded-full border-4 border-green-400 border-t-transparent" /></div>;
